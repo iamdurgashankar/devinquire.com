@@ -39,6 +39,13 @@ function getCandidateBases() {
     bases.push(API_BASE.replace(/\/api\/?$/, "").replace(/\/+$/, ""));
   }
   bases.push("");
+  if (
+    typeof window !== "undefined" &&
+    window.location.hostname !== "localhost" &&
+    window.location.hostname !== "127.0.0.1"
+  ) {
+    bases.push("https://dashboard.devinquire.com/api/public");
+  }
   return Array.from(new Set(bases));
 }
 
@@ -46,7 +53,9 @@ async function fetchJsonWithFallback(subpath, options = {}) {
   let lastError = null;
 
   for (const base of getCandidateBases()) {
-    const url = `${base}/api/payment${subpath}`;
+    const url = base.endsWith("/api/public")
+      ? `${base}/payment${subpath}`
+      : `${base}/api/payment${subpath}`;
     try {
       const res = await fetch(url, options);
       const data = await res.json().catch(() => null);
