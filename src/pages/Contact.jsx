@@ -4,7 +4,7 @@ import { MapPin, Mail, Phone, Globe, Monitor, Clock, CheckCircle2, AlertCircle, 
 import PageLayout from '../components/PageLayout';
 import SEO from '../components/SEO';
 import ModernCTA from '../components/ModernCTA';
-import StripeCheckoutModal from '../components/StripeCheckoutModal';
+import RazorpayCheckoutModal from '../components/RazorpayCheckoutModal';
 import { responsiveSpacing, responsiveContainers } from '../utils/responsive';
 import { submitContactForm } from '../services/emailService';
 
@@ -687,7 +687,7 @@ const Contact = () => {
           secondaryLink="/services"
         />
 
-        <StripeCheckoutModal
+        <RazorpayCheckoutModal
           isOpen={isPreBookingOpen}
           onClose={() => setIsPreBookingOpen(false)}
           initialPlan="consultation"

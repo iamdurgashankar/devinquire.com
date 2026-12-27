@@ -204,8 +204,9 @@ const IDENT_SQL = [
     notes TEXT DEFAULT NULL,
     amount INT NOT NULL COMMENT 'Amount in smallest currency unit (paise)',
     currency VARCHAR(10) NOT NULL DEFAULT 'inr',
-    stripe_session_id VARCHAR(255) DEFAULT NULL UNIQUE,
-    stripe_payment_intent_id VARCHAR(255) DEFAULT NULL,
+    razorpay_order_id VARCHAR(255) DEFAULT NULL UNIQUE,
+    razorpay_payment_id VARCHAR(255) DEFAULT NULL,
+    razorpay_signature VARCHAR(255) DEFAULT NULL,
     payment_status ENUM('pending','paid','failed','expired','refunded') DEFAULT 'pending',
     notified BOOLEAN DEFAULT FALSE,
     ip_address VARCHAR(45) DEFAULT NULL,
@@ -336,6 +337,21 @@ const ALTER_SQL = [
     table: "payments",
     column: "form_payload",
     ddl: `ALTER TABLE payments ADD COLUMN form_payload JSON DEFAULT NULL AFTER inquiry_id`,
+  },
+  {
+    table: "payments",
+    column: "razorpay_order_id",
+    ddl: `ALTER TABLE payments ADD COLUMN razorpay_order_id VARCHAR(255) DEFAULT NULL UNIQUE AFTER currency`,
+  },
+  {
+    table: "payments",
+    column: "razorpay_payment_id",
+    ddl: `ALTER TABLE payments ADD COLUMN razorpay_payment_id VARCHAR(255) DEFAULT NULL AFTER razorpay_order_id`,
+  },
+  {
+    table: "payments",
+    column: "razorpay_signature",
+    ddl: `ALTER TABLE payments ADD COLUMN razorpay_signature VARCHAR(255) DEFAULT NULL AFTER razorpay_payment_id`,
   },
 ];
 

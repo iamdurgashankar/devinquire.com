@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   X,
@@ -10,10 +11,15 @@ import {
   CreditCard,
   Send,
 } from "lucide-react";
-import { PAYMENT_PLANS, createStripeCheckout } from "../services/paymentService";
+import {
+  PAYMENT_PLANS,
+  createRazorpayOrder,
+  loadRazorpayScript,
+  verifyRazorpayPayment,
+} from "../services/paymentService";
 import { logPreBookingCheckout } from "../services/emailService";
 
-export default function StripeCheckoutModal({
+export default function RazorpayCheckoutModal({
   isOpen,
   onClose,
   initialPlan = "consultation",
@@ -21,11 +27,12 @@ export default function StripeCheckoutModal({
   onOptOutSubmit = null,
   isSubmittingQuery = false,
 }) {
+  const navigate = useNavigate();
   const [planType, setPlanType] = useState(
     PAYMENT_PLANS[initialPlan] ? initialPlan : "consultation"
   );
   const [optedOut, setOptedOut] = useState(false);
-  const [isRedirecting, setIsRedirecting] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
 
   useEffect(() => {
@@ -34,14 +41,14 @@ export default function StripeCheckoutModal({
       setPlanType(validPlan);
       setOptedOut(false);
       setErrorMessage("");
-      setIsRedirecting(false);
+      setIsProcessing(false);
     }
   }, [isOpen, initialPlan]);
 
   if (!isOpen) return null;
 
   const activePlan = PAYMENT_PLANS[planType] || PAYMENT_PLANS.consultation;
-  const busy = isRedirecting || isSubmittingQuery;
+  const busy = isProcessing || isSubmittingQuery;
 
   const resolvedService =
     inquiryData?.service?.trim() ||
@@ -50,9 +57,9 @@ export default function StripeCheckoutModal({
       ? "1:1 Technical Consultation"
       : "Custom Engineering Service");
 
-  const handleProceedStripe = async () => {
+  const handleProceedRazorpay = async () => {
     setErrorMessage("");
-    setIsRedirecting(true);
+    setIsProcessing(true);
 
     let loggedInquiryId = inquiryData?.inquiryId || null;
     try {
@@ -79,7 +86,8 @@ export default function StripeCheckoutModal({
       company: (inquiryData?.company || "").trim(),
       timeline: (inquiryData?.timeline || "").trim(),
       subject: (inquiryData?.subject || "").trim(),
-      formSource: inquiryData?.formSource || inquiryData?.form_source || "Contact Form",
+      formSource:
+        inquiryData?.formSource || inquiryData?.form_source || "Contact Form",
       service: resolvedService,
       message: [
         inquiryData?.timeline ? `Timeline: ${inquiryData.timeline}` : null,
@@ -109,13 +117,97 @@ export default function StripeCheckoutModal({
         // ignore storage restrictions
       }
 
-      const checkout = await createStripeCheckout(payload);
-      window.location.assign(checkout.url);
+      const order = await createRazorpayOrder(payload);
+
+      if (order.mode === "payment_link" && order.url) {
+        window.location.assign(order.url);
+        return;
+      }
+
+      const loaded = await loadRazorpayScript();
+      if (!loaded || !window.Razorpay) {
+        throw new Error(
+          "Unable to load Razorpay Checkout script. Please disable any script blocker or check your connection."
+        );
+      }
+
+      const rzp = new window.Razorpay({
+        key: order.keyId,
+        amount: order.amount,
+        currency: order.currency || "INR",
+        name: "DevInquire",
+        description: order.description || activePlan.label,
+        order_id: order.orderId,
+        prefill: order.prefill || {
+          name: payload.name,
+          email: payload.email,
+          contact: payload.phone,
+        },
+        notes: order.notes || {},
+        theme: {
+          color: "#4e45e1",
+        },
+        handler: async (response) => {
+          try {
+            const verified = await verifyRazorpayPayment({
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+              planType: activePlan.id,
+              inquiryId: loggedInquiryId,
+              formData: payload,
+            });
+
+            try {
+              sessionStorage.setItem(
+                "devinquire_razorpay_receipt",
+                JSON.stringify(verified)
+              );
+            } catch {
+              // ignore storage errors
+            }
+
+            setIsProcessing(false);
+            if (onClose) onClose();
+            navigate(
+              `/payment/status?status=success&order_id=${encodeURIComponent(
+                response.razorpay_order_id
+              )}&payment_id=${encodeURIComponent(
+                response.razorpay_payment_id
+              )}&plan=${encodeURIComponent(activePlan.id)}`
+            );
+          } catch (verifyErr) {
+            setErrorMessage(
+              verifyErr.message ||
+                "Payment received, but verification failed. Please contact contact@devinquire.com with your Payment ID."
+            );
+            setIsProcessing(false);
+          }
+        },
+        modal: {
+          ondismiss: () => {
+            setIsProcessing(false);
+            setErrorMessage(
+              "Razorpay checkout was closed before payment completed. You can retry or opt out to submit a free query."
+            );
+          },
+        },
+      });
+
+      rzp.on("payment.failed", (resp) => {
+        setIsProcessing(false);
+        setErrorMessage(
+          resp?.error?.description ||
+            "Razorpay payment failed. Please try another UPI/Card method or opt out to submit a free query."
+        );
+      });
+
+      rzp.open();
     } catch (err) {
       setErrorMessage(
-        err.message || "Unable to connect to Stripe Checkout. Please try again."
+        err.message || "Unable to initialize Razorpay Checkout. Please try again."
       );
-      setIsRedirecting(false);
+      setIsProcessing(false);
     }
   };
 
@@ -288,7 +380,7 @@ export default function StripeCheckoutModal({
                   Opt out of pre-booking — submit standard query only (Free)
                 </div>
                 <p className="text-[12px] text-[var(--apple-text-secondary)] mt-0.5 leading-relaxed">
-                  Skip Stripe pre-booking payment and send your message directly as a general inquiry.
+                  Skip Razorpay pre-booking payment and send your message directly as a general inquiry.
                 </p>
               </div>
             </label>
@@ -309,7 +401,7 @@ export default function StripeCheckoutModal({
                   </div>
                   <div className="flex items-center gap-1.5 text-[11px] text-[var(--apple-text-tertiary)] mt-0.5">
                     <ShieldCheck className="w-3.5 h-3.5 text-[#28CD41]" />
-                    <span>Secured by Stripe · Cards, UPI &amp; Wallets</span>
+                    <span>Secured by Razorpay · UPI, Cards, NetBanking &amp; Wallets</span>
                   </div>
                 </div>
                 <div className="text-right">
@@ -373,17 +465,17 @@ export default function StripeCheckoutModal({
                 )}
                 <button
                   type="button"
-                  onClick={handleProceedStripe}
+                  onClick={handleProceedRazorpay}
                   disabled={busy}
                   className="flex-1 py-3 px-6 apple-pill-btn rounded-full text-[14px] font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60"
                 >
                   <Lock className="w-3.5 h-3.5 badge-white" />
                   <span className="badge-white">
-                    {isRedirecting
-                      ? "Redirecting to Stripe…"
+                    {isProcessing
+                      ? "Opening Razorpay…"
                       : `Pre-Book · Pay ${activePlan.displayPrice}`}
                   </span>
-                  {!isRedirecting && (
+                  {!isProcessing && (
                     <ArrowRight className="w-4 h-4 badge-white" />
                   )}
                 </button>

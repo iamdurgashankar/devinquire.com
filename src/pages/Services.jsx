@@ -25,7 +25,7 @@ import { useState } from "react";
 import PageLayout from "../components/PageLayout";
 import SEO from "../components/SEO";
 import ModernCTA from "../components/ModernCTA";
-import StripeCheckoutModal from "../components/StripeCheckoutModal";
+import RazorpayCheckoutModal from "../components/RazorpayCheckoutModal";
 import {
   responsiveTypography,
   responsiveSpacing,
@@ -174,11 +174,11 @@ const services = [
       "Scalable digital storefronts with frictionless checkout, global payments, and live inventory.",
     features: [
       "Custom Storefront UI",
-      "Stripe & Global Payments",
+      "Razorpay & Global Payments",
       "Real-Time Inventory Sync",
       "Customer Analytics Portal",
     ],
-    technologies: ["Next.js Commerce", "Stripe", "Shopify", "Node.js"],
+    technologies: ["Next.js Commerce", "Razorpay", "Shopify", "Node.js"],
   },
 ];
 
@@ -670,7 +670,7 @@ export default function Services() {
           </div>
         )}
 
-        <StripeCheckoutModal
+        <RazorpayCheckoutModal
           isOpen={isPreBookingOpen}
           onClose={() => {
             setIsPreBookingOpen(false);

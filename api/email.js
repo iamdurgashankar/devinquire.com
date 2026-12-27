@@ -385,22 +385,22 @@ class EmailSender {
       phone: payment.customer_phone || '',
       company: payment.company || '',
       service: payment.service_name || planLabel,
-      form_source: 'Stripe Pre-Booking Checkout',
+      form_source: 'Razorpay Pre-Booking Checkout',
       payment_status: 'paid',
       payment_plan: planLabel,
       payment_amount: amountRupees,
       payment_reference:
-        payment.stripe_payment_intent_id || payment.stripe_session_id || '',
+        payment.razorpay_payment_id || payment.razorpay_order_id || '',
       subject,
       message: [
         `Plan: ${planLabel}`,
         `Amount Paid: ${amountDisplay} (${(payment.currency || 'inr').toUpperCase()})`,
         payment.service_name ? `Selected Service: ${payment.service_name}` : null,
-        payment.stripe_payment_intent_id
-          ? `Stripe Payment Intent: ${payment.stripe_payment_intent_id}`
+        payment.razorpay_payment_id
+          ? `Razorpay Payment ID: ${payment.razorpay_payment_id}`
           : null,
-        payment.stripe_session_id
-          ? `Stripe Session ID: ${payment.stripe_session_id}`
+        payment.razorpay_order_id
+          ? `Razorpay Order ID: ${payment.razorpay_order_id}`
           : null,
         payment.notes ? `\nSubmitted Form Details:\n${payment.notes}` : null,
       ]

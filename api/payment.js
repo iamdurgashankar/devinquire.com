@@ -1,8 +1,9 @@
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const dotenv = require("dotenv");
-const Stripe = require("stripe");
+const Razorpay = require("razorpay");
 const db = require("./db");
 const emailSender = require("./email");
 const { getClientIP } = require("./auth");
@@ -16,13 +17,9 @@ const PAYMENT_PLANS = {
     shortLabel: "Consultation",
     amountRupees: 399,
     amountPaise: 39900,
-    currency: "inr",
+    currency: "INR",
     displayPrice: "₹399/-",
-    defaultProductId: "prod_VhmaGgjRVd1kRB",
-    defaultPriceId: "price_1UgN1eR5aQe9VdOgXcXY9ZbD",
-    defaultPaymentLink: "https://buy.stripe.com/test_cNi9AVevOcRjb704N06Vq00",
-    priceEnvKey: "STRIPE_CONSULTATION_PRICE_ID",
-    linkEnvKey: "STRIPE_CONSULTATION_PAYMENT_LINK",
+    linkEnvKey: "RAZORPAY_CONSULTATION_PAYMENT_LINK",
     description:
       "Dedicated 45-minute 1-on-1 architecture review, tech-stack roadmap, and strategy consultation with DevInquire senior engineers.",
   },
@@ -32,13 +29,9 @@ const PAYMENT_PLANS = {
     shortLabel: "Service Confirmation",
     amountRupees: 99,
     amountPaise: 9900,
-    currency: "inr",
+    currency: "INR",
     displayPrice: "₹99/-",
-    defaultProductId: "prod_VhmaMHWYKlHO9e",
-    defaultPriceId: "price_1UgN1kR5aQe9VdOgrtvdFj37",
-    defaultPaymentLink: "https://buy.stripe.com/test_6oUeVffzS4kNgrk1AO6Vq01",
-    priceEnvKey: "STRIPE_SERVICE_CONFIRMATION_PRICE_ID",
-    linkEnvKey: "STRIPE_SERVICE_CONFIRMATION_PAYMENT_LINK",
+    linkEnvKey: "RAZORPAY_SERVICE_CONFIRMATION_PAYMENT_LINK",
     description:
       "Priority service slot confirmation and immediate onboarding initiation with the DevInquire engineering studio.",
   },
@@ -60,14 +53,14 @@ function isPlaceholder(val) {
   if (!trimmed) return true;
   return (
     trimmed.includes("REPLACE_WITH") ||
-    trimmed === "sk_test_..." ||
-    trimmed === "whsec_..."
+    trimmed === "rzp_test_..." ||
+    trimmed === "rzp_live_..."
   );
 }
 
 /**
  * Live-reads an env variable from process.env or directly from .env files
- * so newly added keys take effect immediately without requiring a server restart.
+ * so newly added Razorpay keys take effect immediately without requiring a restart.
  */
 function getLiveSecret(key) {
   const current = process.env[key];
@@ -92,15 +85,18 @@ function getLiveSecret(key) {
   try {
     if (fs.existsSync(DASHBOARD_STORE_PATH)) {
       const parsed = JSON.parse(fs.readFileSync(DASHBOARD_STORE_PATH, "utf8"));
-      const stripeCfg = parsed?.settings?.stripe_config || {};
-      if (key === "STRIPE_SECRET_KEY" && !isPlaceholder(stripeCfg.secretKey)) {
-        return stripeCfg.secretKey.trim();
+      const rzpCfg = parsed?.settings?.razorpay_config || {};
+      if (key === "RAZORPAY_KEY_ID" && !isPlaceholder(rzpCfg.keyId)) {
+        return rzpCfg.keyId.trim();
+      }
+      if (key === "RAZORPAY_KEY_SECRET" && !isPlaceholder(rzpCfg.keySecret)) {
+        return rzpCfg.keySecret.trim();
       }
       if (
-        key === "STRIPE_WEBHOOK_SECRET" &&
-        !isPlaceholder(stripeCfg.webhookSecret)
+        key === "RAZORPAY_WEBHOOK_SECRET" &&
+        !isPlaceholder(rzpCfg.webhookSecret)
       ) {
-        return stripeCfg.webhookSecret.trim();
+        return rzpCfg.webhookSecret.trim();
       }
     }
   } catch {
@@ -110,54 +106,31 @@ function getLiveSecret(key) {
   return "";
 }
 
-function getStripeClient() {
-  const secretKey = getLiveSecret("STRIPE_SECRET_KEY");
-  if (!secretKey) return null;
-  return new Stripe(secretKey);
-}
-
-function getPlanPriceId(plan) {
-  return getLiveSecret(plan.priceEnvKey) || plan.defaultPriceId;
+function getRazorpayClient() {
+  const keyId = getLiveSecret("RAZORPAY_KEY_ID");
+  const keySecret = getLiveSecret("RAZORPAY_KEY_SECRET");
+  if (!keyId || !keySecret) return null;
+  return {
+    keyId,
+    keySecret,
+    client: new Razorpay({ key_id: keyId, key_secret: keySecret }),
+  };
 }
 
 function getPlanPaymentLink(plan) {
-  return getLiveSecret(plan.linkEnvKey) || plan.defaultPaymentLink;
+  return getLiveSecret(plan.linkEnvKey) || "";
 }
 
-function resolveFrontendOrigin(req) {
-  const isProd = process.env.NODE_ENV === "production";
-  const allowed = (
-    process.env.ALLOWED_ORIGINS
-      ? process.env.ALLOWED_ORIGINS.split(",")
-      : [
-          "http://localhost:3000",
-          "http://localhost:3001",
-          "http://127.0.0.1:3000",
-          "http://127.0.0.1:3001",
-          "https://devinquire.com",
-          "https://www.devinquire.com",
-        ]
-  )
-    .map((o) => o.trim().replace(/\/+$/, ""))
-    .filter(Boolean);
-
-  const reqOrigin = (req.headers.origin || "").trim().replace(/\/+$/, "");
-  if (reqOrigin) {
-    if (allowed.includes(reqOrigin)) return reqOrigin;
-    if (
-      !isProd &&
-      (reqOrigin.startsWith("http://localhost:") ||
-        reqOrigin.startsWith("http://127.0.0.1:"))
-    ) {
-      return reqOrigin;
-    }
-  }
-
-  if (!isProd) {
-    return "http://localhost:3001";
-  }
-
-  return (process.env.APP_URL || "https://devinquire.com").replace(/\/+$/, "");
+function verifyRazorpaySignature(orderId, paymentId, signature, keySecret) {
+  if (!orderId || !paymentId || !signature || !keySecret) return false;
+  const expected = crypto
+    .createHmac("sha256", keySecret)
+    .update(`${orderId}|${paymentId}`)
+    .digest("hex");
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(String(signature).trim(), "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 function validateCheckoutInput(body) {
@@ -223,16 +196,22 @@ function validateCheckoutInput(body) {
       phone: phone || null,
       company: company || null,
       service: service || null,
-      timeline: body?.timeline ? String(body.timeline).trim().slice(0, 100) : null,
-      subject: body?.subject ? String(body.subject).trim().slice(0, 200) : null,
-      formSource: body?.formSource ? String(body.formSource).trim().slice(0, 100) : "Contact Form",
+      timeline: body?.timeline
+        ? String(body.timeline).trim().slice(0, 100)
+        : null,
+      subject: body?.subject
+        ? String(body.subject).trim().slice(0, 200)
+        : null,
+      formSource: body?.formSource
+        ? String(body.formSource).trim().slice(0, 100)
+        : "Contact Form",
       notes: notes || null,
     },
   };
 }
 
 /**
- * Dispatches inquiry + email notifications once for a confirmed payment row.
+ * Dispatches inquiry + email notifications once for a confirmed Razorpay payment.
  */
 async function notifyConfirmedOrder(effectiveRecord, plan) {
   const amountLabel = `₹${Math.round(
@@ -245,15 +224,15 @@ async function notifyConfirmedOrder(effectiveRecord, plan) {
           effectiveRecord.service_name || "Selected Service"
         }`;
   const fullMessage = [
-    `Stripe Payment Confirmed: ${amountLabel} (${plan.label})`,
+    `Razorpay Payment Confirmed: ${amountLabel} (${plan.label})`,
     effectiveRecord.service_name
       ? `Service: ${effectiveRecord.service_name}`
       : null,
-    effectiveRecord.stripe_payment_intent_id
-      ? `Payment Intent: ${effectiveRecord.stripe_payment_intent_id}`
+    effectiveRecord.razorpay_payment_id
+      ? `Razorpay Payment ID: ${effectiveRecord.razorpay_payment_id}`
       : null,
-    effectiveRecord.stripe_session_id
-      ? `Checkout Session: ${effectiveRecord.stripe_session_id}`
+    effectiveRecord.razorpay_order_id
+      ? `Razorpay Order ID: ${effectiveRecord.razorpay_order_id}`
       : null,
     effectiveRecord.notes
       ? `\nProject Brief / Notes:\n${effectiveRecord.notes}`
@@ -303,7 +282,8 @@ async function notifyConfirmedOrder(effectiveRecord, plan) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        inquiry_id: effectiveRecord.inquiry_id || parsedPayload.inquiryId || undefined,
+        inquiry_id:
+          effectiveRecord.inquiry_id || parsedPayload.inquiryId || undefined,
         name: effectiveRecord.customer_name,
         email: effectiveRecord.customer_email,
         phone: effectiveRecord.customer_phone,
@@ -312,16 +292,18 @@ async function notifyConfirmedOrder(effectiveRecord, plan) {
         timeline: parsedPayload.timeline || "",
         subject: subjectLine,
         message: fullMessage,
-        form_source: parsedPayload.formSource || "Stripe Pre-Booking",
+        form_source: parsedPayload.formSource || "Razorpay Pre-Booking",
         payment_status: "paid",
         payment_plan: plan.id,
         payment_amount: Math.round(
           (Number(effectiveRecord.amount) || plan.amountPaise) / 100
         ),
-        payment_currency: String(effectiveRecord.currency || "INR").toUpperCase(),
+        payment_currency: String(
+          effectiveRecord.currency || "INR"
+        ).toUpperCase(),
         payment_reference:
-          effectiveRecord.stripe_payment_intent_id ||
-          effectiveRecord.stripe_session_id ||
+          effectiveRecord.razorpay_payment_id ||
+          effectiveRecord.razorpay_order_id ||
           "",
         paid_at: effectiveRecord.paid_at
           ? new Date(effectiveRecord.paid_at).toISOString()
@@ -339,27 +321,27 @@ async function notifyConfirmedOrder(effectiveRecord, plan) {
 }
 
 /**
- * Idempotently marks a Stripe Checkout Session as paid and dispatches notifications once.
+ * Idempotently marks a Razorpay order/payment as paid and dispatches notifications once.
  */
-async function fulfillPaidSession(session) {
-  if (!session || !session.id) return null;
+async function fulfillRazorpayPayment({
+  orderId,
+  paymentId,
+  signature = null,
+  amountPaise = null,
+  currency = "INR",
+  notes = {},
+  customerEmail = "",
+  customerPhone = null,
+  customerName = "Client",
+  inquiryId = null,
+}) {
+  if (!orderId && !paymentId) return null;
 
-  const sessionId = session.id;
-  const paymentIntentId =
-    typeof session.payment_intent === "string"
-      ? session.payment_intent
-      : session.payment_intent?.id || null;
-
-  const meta = session.metadata || {};
-  const refId = session.client_reference_id
-    ? parseInt(session.client_reference_id, 10)
-    : meta.payment_db_id
-      ? parseInt(meta.payment_db_id, 10)
-      : null;
-
+  const meta = notes || {};
+  const refId = meta.payment_db_id ? parseInt(meta.payment_db_id, 10) : null;
   const planType = PAYMENT_PLANS[meta.plan_type]
     ? meta.plan_type
-    : Number(session.amount_total) === 9900
+    : Number(amountPaise) === 9900
       ? "service_confirmation"
       : "consultation";
   const plan = PAYMENT_PLANS[planType];
@@ -368,23 +350,32 @@ async function fulfillPaidSession(session) {
   let shouldNotify = false;
 
   try {
-    const [existingRows] = await db.query(
-      refId
-        ? "SELECT * FROM payments WHERE stripe_session_id = ? OR id = ? ORDER BY (stripe_session_id = ?) DESC LIMIT 1"
-        : "SELECT * FROM payments WHERE stripe_session_id = ? LIMIT 1",
-      refId ? [sessionId, refId, sessionId] : [sessionId]
-    );
+    let existingRows = [];
+    if (orderId) {
+      [existingRows] = await db.query(
+        refId
+          ? "SELECT * FROM payments WHERE razorpay_order_id = ? OR id = ? ORDER BY (razorpay_order_id = ?) DESC LIMIT 1"
+          : "SELECT * FROM payments WHERE razorpay_order_id = ? LIMIT 1",
+        refId ? [orderId, refId, orderId] : [orderId]
+      );
+    } else if (paymentId) {
+      [existingRows] = await db.query(
+        "SELECT * FROM payments WHERE razorpay_payment_id = ? LIMIT 1",
+        [paymentId]
+      );
+    }
 
     if (existingRows.length > 0) {
       paymentRow = existingRows[0];
       await db.query(
         `UPDATE payments
          SET payment_status = 'paid',
-             stripe_session_id = COALESCE(stripe_session_id, ?),
-             stripe_payment_intent_id = COALESCE(?, stripe_payment_intent_id),
+             razorpay_order_id = COALESCE(razorpay_order_id, ?),
+             razorpay_payment_id = COALESCE(?, razorpay_payment_id),
+             razorpay_signature = COALESCE(?, razorpay_signature),
              paid_at = COALESCE(paid_at, NOW())
          WHERE id = ?`,
-        [sessionId, paymentIntentId, paymentRow.id]
+        [orderId || null, paymentId || null, signature || null, paymentRow.id]
       );
 
       const [claimResult] = await db.query(
@@ -402,20 +393,22 @@ async function fulfillPaidSession(session) {
       const [insertRes] = await db.query(
         `INSERT INTO payments
          (plan_type, service_name, customer_name, customer_email, customer_phone, company, notes,
-          amount, currency, stripe_session_id, stripe_payment_intent_id, payment_status, notified, paid_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', 1, NOW())`,
+          amount, currency, razorpay_order_id, razorpay_payment_id, razorpay_signature, payment_status, notified, inquiry_id, paid_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', 1, ?, NOW())`,
         [
           planType,
           meta.service_name || null,
-          meta.customer_name || session.customer_details?.name || "Client",
-          session.customer_details?.email || session.customer_email || "",
-          meta.customer_phone || session.customer_details?.phone || null,
+          meta.customer_name || customerName || "Client",
+          meta.customer_email || customerEmail || "",
+          meta.customer_phone || customerPhone || null,
           meta.company || null,
           meta.notes || null,
-          session.amount_total || plan.amountPaise,
-          (session.currency || plan.currency).toLowerCase(),
-          sessionId,
-          paymentIntentId,
+          amountPaise || plan.amountPaise,
+          String(currency || plan.currency).toLowerCase(),
+          orderId || null,
+          paymentId || null,
+          signature || null,
+          inquiryId || meta.inquiry_id || null,
         ]
       );
       shouldNotify = true;
@@ -431,20 +424,19 @@ async function fulfillPaidSession(session) {
 
   const effectiveRecord = paymentRow || {
     id: refId || null,
+    inquiry_id: inquiryId || meta.inquiry_id || null,
     plan_type: planType,
     service_name: meta.service_name || null,
-    customer_name:
-      meta.customer_name || session.customer_details?.name || "Client",
-    customer_email:
-      session.customer_details?.email || session.customer_email || "",
-    customer_phone:
-      meta.customer_phone || session.customer_details?.phone || null,
+    customer_name: meta.customer_name || customerName || "Client",
+    customer_email: meta.customer_email || customerEmail || "",
+    customer_phone: meta.customer_phone || customerPhone || null,
     company: meta.company || null,
     notes: meta.notes || null,
-    amount: session.amount_total || plan.amountPaise,
-    currency: (session.currency || plan.currency).toLowerCase(),
-    stripe_session_id: sessionId,
-    stripe_payment_intent_id: paymentIntentId,
+    amount: amountPaise || plan.amountPaise,
+    currency: String(currency || plan.currency).toLowerCase(),
+    razorpay_order_id: orderId || null,
+    razorpay_payment_id: paymentId || null,
+    razorpay_signature: signature || null,
     payment_status: "paid",
     paid_at: new Date().toISOString(),
   };
@@ -460,7 +452,9 @@ async function fulfillPaidSession(session) {
  * GET /api/payment/plans
  */
 router.get("/plans", (req, res) => {
-  const hasSecretKey = Boolean(getLiveSecret("STRIPE_SECRET_KEY"));
+  const keyId = getLiveSecret("RAZORPAY_KEY_ID");
+  const keySecret = getLiveSecret("RAZORPAY_KEY_SECRET");
+  const hasKeys = Boolean(keyId && keySecret);
   const plans = Object.values(PAYMENT_PLANS).map((p) => ({
     id: p.id,
     label: p.label,
@@ -470,36 +464,89 @@ router.get("/plans", (req, res) => {
     currency: p.currency,
     displayPrice: p.displayPrice,
     description: p.description,
-    productId: p.defaultProductId,
-    priceId: getPlanPriceId(p),
-    paymentLink: getPlanPaymentLink(p),
+    paymentLink: getPlanPaymentLink(p) || null,
   }));
 
   res.json({
     success: true,
-    stripeConfigured: true,
-    mode: hasSecretKey ? "checkout_session" : "payment_link",
+    gateway: "razorpay",
+    razorpayConfigured: hasKeys,
+    keyId: hasKeys ? keyId : null,
+    mode: hasKeys
+      ? "razorpay_checkout"
+      : plans.some((p) => p.paymentLink)
+        ? "payment_link"
+        : "not_configured",
     currency: "INR",
     plans,
   });
 });
 
 /**
- * POST /api/payment/create-checkout-session
+ * POST /api/payment/create-order (and /api/create-order)
  */
-router.post("/create-checkout-session", async (req, res) => {
+router.post("/create-order", async (req, res) => {
   const ip = getClientIP(req);
-  const validation = validateCheckoutInput(req.body || {});
-  if (!validation.valid) {
-    return res.status(400).json({
-      success: false,
-      message: validation.message,
-    });
+  const body = req.body || {};
+  const isDirectAmountOrder =
+    !body.planType && body.amount !== undefined && body.amount !== null;
+
+  let plan = PAYMENT_PLANS.consultation;
+  let sanitized = null;
+  let orderAmountPaise = 0;
+  let orderCurrency = "INR";
+  let customReceipt = "";
+
+  if (isDirectAmountOrder) {
+    const parsedAmount = Number(body.amount);
+    if (!Number.isInteger(parsedAmount) || parsedAmount < 100) {
+      return res.status(400).json({
+        success: false,
+        message: "Amount must be an integer of at least 100 paise (₹1.00).",
+      });
+    }
+    orderAmountPaise = parsedAmount;
+    orderCurrency = String(body.currency || "INR").trim().toUpperCase();
+    customReceipt = String(body.receipt || `rcpt_${Date.now()}`)
+      .trim()
+      .slice(0, 40);
+    if (parsedAmount === PAYMENT_PLANS.service_confirmation.amountPaise) {
+      plan = PAYMENT_PLANS.service_confirmation;
+    }
+    sanitized = {
+      planType: plan.id,
+      inquiryId: body.inquiryId ? String(body.inquiryId).trim() : null,
+      name: String(body.name || "Website Client").trim().slice(0, 100),
+      email: String(body.email || "contact@devinquire.com").trim().toLowerCase(),
+      phone: body.phone ? String(body.phone).trim() : null,
+      company: body.company ? String(body.company).trim() : null,
+      service: body.service ? String(body.service).trim() : plan.label,
+      timeline: null,
+      subject: null,
+      formSource: "Razorpay Checkout",
+      notes: body.notes ? String(body.notes).trim().slice(0, 5000) : null,
+    };
+  } else {
+    const validation = validateCheckoutInput(body);
+    if (!validation.valid) {
+      return res.status(400).json({
+        success: false,
+        message: validation.message,
+      });
+    }
+    sanitized = validation.sanitized;
+    plan = PAYMENT_PLANS[sanitized.planType];
+    orderAmountPaise = plan.amountPaise;
+    orderCurrency = plan.currency;
+    if (orderAmountPaise < 100) {
+      return res.status(400).json({
+        success: false,
+        message: "Minimum Razorpay order amount is 100 paise.",
+      });
+    }
   }
 
-  const { sanitized } = validation;
-  const plan = PAYMENT_PLANS[sanitized.planType];
-  const stripe = getStripeClient();
+  const rzp = getRazorpayClient();
 
   let paymentDbId = null;
   const formPayloadStr = JSON.stringify({
@@ -514,6 +561,7 @@ router.post("/create-checkout-session", async (req, res) => {
     formSource: sanitized.formSource,
     notes: sanitized.notes,
   });
+
   try {
     const [result] = await db.query(
       `INSERT INTO payments
@@ -527,8 +575,8 @@ router.post("/create-checkout-session", async (req, res) => {
         sanitized.phone,
         sanitized.company,
         sanitized.notes,
-        plan.amountPaise,
-        plan.currency,
+        orderAmountPaise,
+        orderCurrency.toLowerCase(),
         ip,
         sanitized.inquiryId,
         formPayloadStr,
@@ -539,18 +587,12 @@ router.post("/create-checkout-session", async (req, res) => {
     console.warn("[Payment] Initial DB insert warning:", dbErr.message);
   }
 
-  // If STRIPE_SECRET_KEY is not present locally, seamlessly redirect via the provisioned Stripe Payment Link
-  if (!stripe) {
+  if (!rzp) {
     const paymentLink = getPlanPaymentLink(plan);
     if (paymentLink) {
-      const urlObj = new URL(paymentLink);
-      urlObj.searchParams.set("prefilled_email", sanitized.email);
-      if (paymentDbId) {
-        urlObj.searchParams.set("client_reference_id", String(paymentDbId));
-      }
       return res.json({
         success: true,
-        url: urlObj.toString(),
+        url: paymentLink,
         paymentId: paymentDbId,
         mode: "payment_link",
       });
@@ -558,64 +600,42 @@ router.post("/create-checkout-session", async (req, res) => {
 
     return res.status(503).json({
       success: false,
-      code: "STRIPE_NOT_CONFIGURED",
+      code: "RAZORPAY_NOT_CONFIGURED",
       message:
-        "Stripe payment gateway is not configured yet. Please set STRIPE_SECRET_KEY in devinquire.com/.env.",
+        "Razorpay payment gateway is not configured yet. Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in your server .env file.",
     });
   }
 
-  const origin = resolveFrontendOrigin(req);
-  const priceId = getPlanPriceId(plan);
-
   try {
-    const lineItem = priceId
-      ? { price: priceId, quantity: 1 }
-      : {
-          quantity: 1,
-          price_data: {
-            currency: plan.currency,
-            unit_amount: plan.amountPaise,
-            product_data: {
-              name:
-                plan.id === "service_confirmation" && sanitized.service
-                  ? `${plan.label} — ${sanitized.service}`
-                  : plan.label,
-              description: plan.description,
-            },
-          },
-        };
+    const receiptId =
+      customReceipt ||
+      `di_${plan.id === "consultation" ? "con" : "svc"}_${
+        paymentDbId || Date.now()
+      }`.slice(0, 40);
 
-    const session = await stripe.checkout.sessions.create({
-      mode: "payment",
-      customer_email: sanitized.email,
-      client_reference_id: paymentDbId ? String(paymentDbId) : undefined,
-      billing_address_collection: "auto",
-      phone_number_collection: { enabled: true },
-      line_items: [lineItem],
-      metadata: {
-        payment_db_id: paymentDbId ? String(paymentDbId) : "",
-        inquiry_id: sanitized.inquiryId ? String(sanitized.inquiryId) : "",
-        plan_type: plan.id,
-        service_name: (sanitized.service || "").slice(0, 200),
-        customer_name: sanitized.name.slice(0, 100),
-        customer_phone: (sanitized.phone || "").slice(0, 30),
-        company: (sanitized.company || "").slice(0, 200),
-        timeline: (sanitized.timeline || "").slice(0, 100),
-        form_source: (sanitized.formSource || "Contact Form").slice(0, 100),
-        notes: (sanitized.notes || "").slice(0, 450),
-      },
-      success_url: `${origin}/payment/status?status=success&session_id={CHECKOUT_SESSION_ID}&plan=${encodeURIComponent(
-        plan.id
-      )}`,
-      cancel_url: `${origin}/payment/status?status=cancelled&plan=${encodeURIComponent(
-        plan.id
-      )}`,
+    const orderNotes = {
+      payment_db_id: paymentDbId ? String(paymentDbId) : "",
+      inquiry_id: sanitized.inquiryId ? String(sanitized.inquiryId) : "",
+      plan_type: plan.id,
+      service_name: (sanitized.service || "").slice(0, 200),
+      customer_name: sanitized.name.slice(0, 100),
+      customer_email: sanitized.email.slice(0, 200),
+      customer_phone: (sanitized.phone || "").slice(0, 30),
+      company: (sanitized.company || "").slice(0, 200),
+      form_source: (sanitized.formSource || "Contact Form").slice(0, 100),
+    };
+
+    const order = await rzp.client.orders.create({
+      amount: orderAmountPaise,
+      currency: orderCurrency,
+      receipt: receiptId,
+      notes: orderNotes,
     });
 
     if (paymentDbId) {
       await db
-        .query("UPDATE payments SET stripe_session_id = ? WHERE id = ?", [
-          session.id,
+        .query("UPDATE payments SET razorpay_order_id = ? WHERE id = ?", [
+          order.id,
           paymentDbId,
         ])
         .catch(() => {});
@@ -623,12 +643,38 @@ router.post("/create-checkout-session", async (req, res) => {
 
     return res.json({
       success: true,
-      sessionId: session.id,
-      url: session.url,
-      mode: "checkout_session",
+      mode: "razorpay_checkout",
+      keyId: rzp.keyId,
+      order_id: order.id,
+      orderId: order.id,
+      amount: order.amount,
+      currency: order.currency,
+      paymentDbId,
+      planType: plan.id,
+      planLabel: plan.label,
+      description:
+        plan.id === "service_confirmation" && sanitized.service
+          ? `${plan.label} — ${sanitized.service}`
+          : plan.label,
+      prefill: {
+        name: sanitized.name,
+        email: sanitized.email,
+        contact: sanitized.phone || "",
+      },
+      notes: orderNotes,
     });
-  } catch (stripeErr) {
-    console.error("[Payment] Stripe checkout creation error:", stripeErr.message);
+  } catch (rzpErr) {
+    const statusCode =
+      rzpErr?.statusCode === 401
+        ? 401
+        : rzpErr?.statusCode === 400
+          ? 400
+          : 500;
+    const errMsg =
+      rzpErr?.error?.description ||
+      rzpErr?.message ||
+      "Unable to initialize Razorpay order. Please check your Razorpay API keys.";
+    console.error("[Payment] Razorpay order creation error:", errMsg);
     if (paymentDbId) {
       await db
         .query("UPDATE payments SET payment_status = 'failed' WHERE id = ?", [
@@ -636,246 +682,289 @@ router.post("/create-checkout-session", async (req, res) => {
         ])
         .catch(() => {});
     }
-    return res.status(502).json({
+    return res.status(statusCode).json({
+      success: false,
+      message: errMsg,
+    });
+  }
+});
+
+/**
+ * POST /api/payment/verify-payment
+ * Verifies Razorpay Checkout handler payload (razorpay_order_id, razorpay_payment_id, razorpay_signature).
+ */
+router.post("/verify-payment", async (req, res) => {
+  const body = req.body || {};
+  const orderId = String(body.razorpay_order_id || "").trim();
+  const paymentId = String(body.razorpay_payment_id || "").trim();
+  const signature = String(body.razorpay_signature || "").trim();
+  const planHint = String(body.planType || "consultation").trim();
+
+  if (!orderId || !paymentId || !signature) {
+    return res.status(400).json({
       success: false,
       message:
-        stripeErr.message ||
-        "Unable to initialize Stripe Checkout session. Please try again.",
+        "Missing Razorpay verification fields (razorpay_order_id, razorpay_payment_id, razorpay_signature).",
     });
   }
+
+  const rzp = getRazorpayClient();
+  if (!rzp) {
+    return res.status(503).json({
+      success: false,
+      message: "Razorpay keys are not configured on the server.",
+    });
+  }
+
+  const isValid = verifyRazorpaySignature(
+    orderId,
+    paymentId,
+    signature,
+    rzp.keySecret
+  );
+  if (!isValid) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid Razorpay payment signature. Verification rejected.",
+    });
+  }
+
+  const formData = body.formData || {};
+  const plan = PAYMENT_PLANS[planHint] || PAYMENT_PLANS.consultation;
+
+  let orderDetails = null;
+  try {
+    orderDetails = await rzp.client.orders.fetch(orderId);
+  } catch {
+    // non-fatal; DB + signature already verified
+  }
+
+  const record = await fulfillRazorpayPayment({
+    orderId,
+    paymentId,
+    signature,
+    amountPaise: orderDetails?.amount || plan.amountPaise,
+    currency: orderDetails?.currency || "INR",
+    notes: {
+      ...(orderDetails?.notes || {}),
+      plan_type: orderDetails?.notes?.plan_type || plan.id,
+      service_name: formData.service || orderDetails?.notes?.service_name || "",
+      customer_name:
+        formData.name || orderDetails?.notes?.customer_name || "Client",
+      customer_email:
+        formData.email || orderDetails?.notes?.customer_email || "",
+      customer_phone:
+        formData.phone || orderDetails?.notes?.customer_phone || "",
+      company: formData.company || orderDetails?.notes?.company || "",
+      notes: formData.message || formData.notes || "",
+      inquiry_id: body.inquiryId || formData.inquiryId || "",
+    },
+    customerName: formData.name || "Client",
+    customerEmail: formData.email || "",
+    customerPhone: formData.phone || null,
+    inquiryId: body.inquiryId || formData.inquiryId || null,
+  });
+
+  const resolvedPlan =
+    PAYMENT_PLANS[record?.plan_type] ||
+    PAYMENT_PLANS[planHint] ||
+    PAYMENT_PLANS.consultation;
+
+  return res.json({
+    success: true,
+    data: {
+      orderId,
+      paymentId,
+      transactionId: paymentId,
+      inquiryId: record?.inquiry_id || body.inquiryId || null,
+      paymentStatus: "paid",
+      isPaid: true,
+      planType: resolvedPlan.id,
+      planLabel: resolvedPlan.label,
+      serviceName: record?.service_name || formData.service || null,
+      amountRupees: Math.round(
+        (Number(record?.amount) || resolvedPlan.amountPaise) / 100
+      ),
+      currency: String(record?.currency || "INR").toUpperCase(),
+      customerName: record?.customer_name || formData.name || "Client",
+      customerEmail: record?.customer_email || formData.email || "",
+      customerPhone: record?.customer_phone || formData.phone || null,
+      company: record?.company || formData.company || null,
+      paidAt: record?.paid_at || new Date().toISOString(),
+    },
+  });
 });
 
 /**
- * GET /api/payment/verify-session?session_id=cs_...&plan=...
+ * GET /api/payment/verify-payment?order_id=...&payment_id=...&plan=...
+ * Used by /payment/status when refreshed or navigated to directly.
  */
-router.get("/verify-session", async (req, res) => {
-  const sessionId = String(req.query.session_id || "").trim();
+router.get("/verify-payment", async (req, res) => {
+  const orderId = String(req.query.order_id || "").trim();
+  const paymentId = String(req.query.payment_id || "").trim();
   const planHint = String(req.query.plan || "consultation").trim();
-  if (!sessionId || !sessionId.startsWith("cs_")) {
+
+  if (!orderId && !paymentId) {
     return res.status(400).json({
       success: false,
-      message: "Valid Stripe session_id is required.",
+      message: "Razorpay order_id or payment_id is required.",
     });
   }
 
-  const stripe = getStripeClient();
-
-  // When STRIPE_SECRET_KEY is not present locally (Payment Link redirect flow),
-  // reconcile the completed Stripe redirect against the pending local payment record.
-  if (!stripe) {
-    const plan = PAYMENT_PLANS[planHint] || PAYMENT_PLANS.consultation;
-    let record = null;
-    let shouldNotify = false;
-
-    try {
-      const [bySession] = await db.query(
-        "SELECT * FROM payments WHERE stripe_session_id = ? LIMIT 1",
-        [sessionId]
-      );
-      if (bySession.length > 0) {
-        record = bySession[0];
-      } else {
-        const [recentPending] = await db.query(
-          `SELECT * FROM payments
-           WHERE plan_type = ? AND payment_status = 'pending' AND stripe_session_id IS NULL
-           ORDER BY created_at DESC LIMIT 1`,
-          [plan.id]
-        );
-        if (recentPending.length > 0) {
-          record = recentPending[0];
-          await db.query(
-            `UPDATE payments
-             SET stripe_session_id = ?, payment_status = 'paid', paid_at = COALESCE(paid_at, NOW())
-             WHERE id = ?`,
-            [sessionId, record.id]
-          );
-          const [claim] = await db.query(
-            "UPDATE payments SET notified = 1 WHERE id = ? AND notified = 0",
-            [record.id]
-          );
-          shouldNotify = claim && claim.affectedRows === 1;
-          const [fresh] = await db.query(
-            "SELECT * FROM payments WHERE id = ? LIMIT 1",
-            [record.id]
-          );
-          if (fresh.length > 0) record = fresh[0];
-        }
-      }
-    } catch (dbErr) {
-      console.warn("[Payment] Payment Link reconciliation warning:", dbErr.message);
-    }
-
-    if (shouldNotify && record) {
-      await notifyConfirmedOrder(record, plan);
-    }
-
-    return res.json({
-      success: true,
-      data: {
-        sessionId,
-        inquiryId: record?.inquiry_id || null,
-        paymentStatus: "paid",
-        isPaid: true,
-        planType: plan.id,
-        planLabel: plan.label,
-        serviceName: record?.service_name || null,
-        amountRupees: plan.amountRupees,
-        currency: plan.currency.toUpperCase(),
-        customerName: record?.customer_name || null,
-        customerEmail: record?.customer_email || null,
-        customerPhone: record?.customer_phone || null,
-        company: record?.company || null,
-        transactionId: sessionId,
-        paidAt: record?.paid_at || new Date().toISOString(),
-      },
-    });
-  }
-
+  let record = null;
   try {
-    const session = await stripe.checkout.sessions.retrieve(sessionId, {
-      expand: ["payment_intent"],
-    });
-
-    const isPaid = session.payment_status === "paid";
-    let record = null;
-
-    if (isPaid) {
-      record = await fulfillPaidSession(session);
-    } else {
-      const [rows] = await db
-        .query("SELECT * FROM payments WHERE stripe_session_id = ? LIMIT 1", [
-          sessionId,
-        ])
-        .catch(() => [[]]);
+    if (orderId) {
+      const [rows] = await db.query(
+        "SELECT * FROM payments WHERE razorpay_order_id = ? LIMIT 1",
+        [orderId]
+      );
+      record = rows[0] || null;
+    } else if (paymentId) {
+      const [rows] = await db.query(
+        "SELECT * FROM payments WHERE razorpay_payment_id = ? LIMIT 1",
+        [paymentId]
+      );
       record = rows[0] || null;
     }
+  } catch (dbErr) {
+    console.warn("[Payment] Verify status lookup warning:", dbErr.message);
+  }
 
-    const planType =
-      record?.plan_type ||
-      session.metadata?.plan_type ||
-      (Number(session.amount_total) === 9900
-        ? "service_confirmation"
-        : "consultation");
-    const plan = PAYMENT_PLANS[planType] || PAYMENT_PLANS.consultation;
+  const rzp = getRazorpayClient();
+  if ((!record || record.payment_status !== "paid") && rzp && paymentId) {
+    try {
+      const paymentObj = await rzp.client.payments.fetch(paymentId);
+      if (
+        paymentObj &&
+        (paymentObj.status === "captured" || paymentObj.status === "authorized")
+      ) {
+        record = await fulfillRazorpayPayment({
+          orderId: paymentObj.order_id || orderId,
+          paymentId: paymentObj.id,
+          amountPaise: paymentObj.amount,
+          currency: paymentObj.currency,
+          notes: paymentObj.notes || {},
+          customerEmail: paymentObj.email || "",
+          customerPhone: paymentObj.contact || null,
+        });
+      }
+    } catch {
+      // ignore if payment fetch fails
+    }
+  }
 
-    return res.json({
-      success: true,
-      data: {
-        sessionId: session.id,
-        paymentStatus: session.payment_status,
-        isPaid,
-        planType: plan.id,
-        planLabel: plan.label,
-        serviceName:
-          record?.service_name || session.metadata?.service_name || null,
-        amountRupees: Math.round(
-          (Number(session.amount_total) || plan.amountPaise) / 100
-        ),
-        currency: (session.currency || plan.currency).toUpperCase(),
-        customerName:
-          record?.customer_name ||
-          session.metadata?.customer_name ||
-          session.customer_details?.name ||
-          "Client",
-        customerEmail:
-          record?.customer_email ||
-          session.customer_details?.email ||
-          session.customer_email ||
-          "",
-        transactionId:
-          typeof session.payment_intent === "string"
-            ? session.payment_intent
-            : session.payment_intent?.id || session.id,
-        paidAt: record?.paid_at || new Date().toISOString(),
-      },
-    });
-  } catch (err) {
-    console.error("[Payment] Session verification error:", err.message);
-    return res.status(400).json({
+  if (!record) {
+    return res.status(404).json({
       success: false,
-      message: "Could not verify payment session.",
+      message: "Payment record not found.",
     });
   }
+
+  const plan =
+    PAYMENT_PLANS[record.plan_type] ||
+    PAYMENT_PLANS[planHint] ||
+    PAYMENT_PLANS.consultation;
+  const isPaid = record.payment_status === "paid";
+
+  return res.json({
+    success: true,
+    data: {
+      orderId: record.razorpay_order_id || orderId,
+      paymentId: record.razorpay_payment_id || paymentId,
+      transactionId:
+        record.razorpay_payment_id || record.razorpay_order_id || paymentId,
+      inquiryId: record.inquiry_id || null,
+      paymentStatus: record.payment_status,
+      isPaid,
+      planType: plan.id,
+      planLabel: plan.label,
+      serviceName: record.service_name || null,
+      amountRupees: Math.round(
+        (Number(record.amount) || plan.amountPaise) / 100
+      ),
+      currency: String(record.currency || "INR").toUpperCase(),
+      customerName: record.customer_name || "Client",
+      customerEmail: record.customer_email || "",
+      customerPhone: record.customer_phone || null,
+      company: record.company || null,
+      paidAt: record.paid_at || new Date().toISOString(),
+    },
+  });
 });
 
 /**
- * Raw body webhook handler for Stripe events: POST /api/payment/webhook
+ * Raw body webhook handler for Razorpay events: POST /api/payment/webhook
  */
 async function handleWebhook(req, res) {
-  const stripe = getStripeClient();
-  if (!stripe) {
-    return res
-      .status(503)
-      .json({ success: false, message: "Stripe not configured" });
+  const webhookSecret = getLiveSecret("RAZORPAY_WEBHOOK_SECRET");
+  const isProd = process.env.NODE_ENV === "production";
+  const rawBody = Buffer.isBuffer(req.body)
+    ? req.body.toString("utf8")
+    : JSON.stringify(req.body || {});
+
+  if (webhookSecret) {
+    const signature = req.headers["x-razorpay-signature"];
+    if (!signature) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Missing X-Razorpay-Signature header" });
+    }
+    const expected = crypto
+      .createHmac("sha256", webhookSecret)
+      .update(rawBody)
+      .digest("hex");
+    const a = Buffer.from(expected, "utf8");
+    const b = Buffer.from(String(signature).trim(), "utf8");
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid Razorpay webhook signature" });
+    }
+  } else if (isProd) {
+    return res.status(500).json({
+      success: false,
+      message: "RAZORPAY_WEBHOOK_SECRET is required in production.",
+    });
   }
 
-  const webhookSecret = getLiveSecret("STRIPE_WEBHOOK_SECRET");
-  const isProd = process.env.NODE_ENV === "production";
   let event;
-
   try {
-    if (webhookSecret) {
-      const sig = req.headers["stripe-signature"];
-      if (!sig) {
-        return res
-          .status(400)
-          .json({ success: false, message: "Missing Stripe-Signature header" });
-      }
-      event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
-    } else if (!isProd) {
-      const payloadStr = Buffer.isBuffer(req.body)
-        ? req.body.toString("utf8")
-        : JSON.stringify(req.body || {});
-      event = JSON.parse(payloadStr);
-    } else {
-      return res.status(500).json({
-        success: false,
-        message: "STRIPE_WEBHOOK_SECRET is required in production.",
-      });
-    }
-  } catch (err) {
-    console.error("[Payment][Webhook] Signature error:", err.message);
+    event = JSON.parse(rawBody);
+  } catch {
     return res
       .status(400)
-      .json({ success: false, message: `Webhook Error: ${err.message}` });
+      .json({ success: false, message: "Invalid JSON webhook payload" });
   }
 
   try {
-    switch (event.type) {
-      case "checkout.session.completed":
-      case "checkout.session.async_payment_succeeded": {
-        const session = event.data.object;
-        if (
-          session.payment_status === "paid" ||
-          event.type === "checkout.session.async_payment_succeeded"
-        ) {
-          await fulfillPaidSession(session);
-        }
-        break;
+    const eventName = event?.event || "";
+    const paymentEntity = event?.payload?.payment?.entity || null;
+    const orderEntity = event?.payload?.order?.entity || null;
+
+    if (eventName === "payment.captured" || eventName === "order.paid") {
+      const entity = paymentEntity || {};
+      const orderId = entity.order_id || orderEntity?.id || "";
+      const paymentId = entity.id || "";
+      if (orderId || paymentId) {
+        await fulfillRazorpayPayment({
+          orderId,
+          paymentId,
+          amountPaise: entity.amount || orderEntity?.amount,
+          currency: entity.currency || orderEntity?.currency || "INR",
+          notes: entity.notes || orderEntity?.notes || {},
+          customerEmail: entity.email || "",
+          customerPhone: entity.contact || null,
+        });
       }
-      case "checkout.session.async_payment_failed": {
-        const session = event.data.object;
-        await db
-          .query(
-            "UPDATE payments SET payment_status = 'failed' WHERE stripe_session_id = ?",
-            [session.id]
-          )
-          .catch(() => {});
-        break;
-      }
-      case "checkout.session.expired": {
-        const session = event.data.object;
-        await db
-          .query(
-            "UPDATE payments SET payment_status = 'expired' WHERE stripe_session_id = ? AND payment_status = 'pending'",
-            [session.id]
-          )
-          .catch(() => {});
-        break;
-      }
-      default:
-        break;
+    } else if (eventName === "payment.failed" && paymentEntity?.order_id) {
+      await db
+        .query(
+          "UPDATE payments SET payment_status = 'failed' WHERE razorpay_order_id = ?",
+          [paymentEntity.order_id]
+        )
+        .catch(() => {});
     }
+
     return res.json({ received: true });
   } catch (err) {
     console.error("[Payment][Webhook] Handler error:", err.message);

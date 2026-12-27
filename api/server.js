@@ -70,7 +70,7 @@ if (isProd) {
             "'self'",
             "'unsafe-inline'",
             "'unsafe-eval'",
-            "https://js.stripe.com",
+            "https://checkout.razorpay.com",
           ],
           "style-src": [
             "'self'",
@@ -84,14 +84,15 @@ if (isProd) {
             "https://devinquire.com",
             "https://dashboard.devinquire.com",
             "https://mcyngpjwkcxodglewdwd.supabase.co",
-            "https://api.stripe.com",
-            "https://checkout.stripe.com",
+            "https://api.razorpay.com",
+            "https://lumberjack.razorpay.com",
+            "https://checkout.razorpay.com",
             "https://api.web3forms.com",
           ],
           "frame-src": [
             "'self'",
-            "https://js.stripe.com",
-            "https://checkout.stripe.com",
+            "https://api.razorpay.com",
+            "https://checkout.razorpay.com",
           ],
           "frame-ancestors": [
             "'self'",
@@ -127,7 +128,7 @@ app.use(
   }),
 );
 
-// Stripe server-to-server webhook requires raw Buffer body before express.json() and CORS Origin enforcement
+// Razorpay server-to-server webhook requires raw Buffer body before express.json() and CORS Origin enforcement
 const paymentRouter = require("./payment");
 app.post(
   ["/api/payment/webhook", "/api/payment.php/webhook"],
@@ -392,11 +393,19 @@ for (const p of [
   app.use(p, syncPostsRouter);
 }
 
-// Stripe Payment Gateway endpoints (Consultation ₹399 / Service Confirmation ₹99)
+// Razorpay Payment Gateway endpoints (Consultation ₹399 / Service Confirmation ₹99)
 const paymentLimiter = createLimiter(15 * 60 * 1000, 40, "payment");
 for (const p of ["/api/payment", "/api/payment.php"]) {
   app.use(p, paymentLimiter, paymentRouter);
 }
+app.post("/api/create-order", paymentLimiter, (req, res, next) => {
+  req.url = "/create-order";
+  paymentRouter(req, res, next);
+});
+app.post("/api/verify-payment", paymentLimiter, (req, res, next) => {
+  req.url = "/verify-payment";
+  paymentRouter(req, res, next);
+});
 
 // Base API route check
 app.get("/api/health", (req, res) => {

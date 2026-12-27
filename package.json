@@ -23,12 +23,12 @@
     "morgan": "^1.12.1",
     "mysql2": "^3.24.6",
     "nodemailer": "^10.5.0",
+    "razorpay": "^2.9.8",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-helmet-async": "^2.0.5",
     "react-router-dom": "^6.30.6",
-    "react-scripts": "^5.0.1",
-    "stripe": "^23.2.0"
+    "react-scripts": "^5.0.1"
   },
   "devDependencies": {
     "autoprefixer": "^10.6.2",

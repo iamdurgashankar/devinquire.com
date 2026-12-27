@@ -8,9 +8,6 @@ export const PAYMENT_PLANS = {
     amountRupees: 399,
     displayPrice: "₹399/-",
     badge: "45-Min Expert Roadmap Session",
-    stripeProductId: "prod_VhmaGgjRVd1kRB",
-    stripePriceId: "price_1UgN1eR5aQe9VdOgXcXY9ZbD",
-    paymentLink: "https://buy.stripe.com/test_cNi9AVevOcRjb704N06Vq00",
     description:
       "Map out your idea, right tech stack, timeline & honest budget live with a senior engineer.",
     highlights: [
@@ -26,9 +23,6 @@ export const PAYMENT_PLANS = {
     amountRupees: 99,
     displayPrice: "₹99/-",
     badge: "Instant Slot Reservation",
-    stripeProductId: "prod_VhmaMHWYKlHO9e",
-    stripePriceId: "price_1UgN1kR5aQe9VdOgrtvdFj37",
-    paymentLink: "https://buy.stripe.com/test_6oUeVffzS4kNgrk1AO6Vq01",
     description:
       "Confirm your chosen service & lock a priority onboarding spot today—100% credited to your final bill.",
     highlights: [
@@ -81,44 +75,70 @@ async function fetchJsonWithFallback(subpath, options = {}) {
   );
 }
 
-export async function createStripeCheckout(payload) {
-  try {
-    const { data } = await fetchJsonWithFallback("/create-checkout-session", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+let razorpayScriptPromise = null;
 
-    if (data?.success && data?.url) {
-      return data;
-    }
-  } catch (err) {
-    // Only surface client validation errors (400); if backend is offline, fall back to direct Stripe Payment Link
-    if (err.status === 400) {
-      throw err;
-    }
+export function loadRazorpayScript() {
+  if (typeof window !== "undefined" && window.Razorpay) {
+    return Promise.resolve(true);
   }
+  if (razorpayScriptPromise) return razorpayScriptPromise;
 
-  const plan = PAYMENT_PLANS[payload?.planType] || PAYMENT_PLANS.consultation;
-  const fallbackUrl = new URL(plan.paymentLink);
-  if (payload?.email) {
-    fallbackUrl.searchParams.set("prefilled_email", payload.email.trim());
-  }
-  return {
-    success: true,
-    url: fallbackUrl.toString(),
-    mode: "payment_link_fallback",
-  };
+  razorpayScriptPromise = new Promise((resolve) => {
+    const script = document.createElement("script");
+    script.src = "https://checkout.razorpay.com/v1/checkout.js";
+    script.async = true;
+    script.onload = () => resolve(true);
+    script.onerror = () => {
+      razorpayScriptPromise = null;
+      resolve(false);
+    };
+    document.body.appendChild(script);
+  });
+
+  return razorpayScriptPromise;
 }
 
-export async function verifyStripeSession(sessionId, planType = "consultation") {
+export async function createRazorpayOrder(payload) {
+  const { data } = await fetchJsonWithFallback("/create-order", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  if (!data?.success) {
+    throw new Error(data?.message || "Unable to initialize Razorpay order.");
+  }
+  return data;
+}
+
+export async function verifyRazorpayPayment(payload) {
+  const { data } = await fetchJsonWithFallback("/verify-payment", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  if (!data?.success || !data?.data) {
+    throw new Error(data?.message || "Unable to verify Razorpay payment.");
+  }
+  return data.data;
+}
+
+export async function verifyRazorpayStatus({
+  orderId = "",
+  paymentId = "",
+  planType = "consultation",
+}) {
+  const params = new URLSearchParams();
+  if (orderId) params.set("order_id", orderId);
+  if (paymentId) params.set("payment_id", paymentId);
+  if (planType) params.set("plan", planType);
+
   const { data } = await fetchJsonWithFallback(
-    `/verify-session?session_id=${encodeURIComponent(
-      sessionId
-    )}&plan=${encodeURIComponent(planType)}`
+    `/verify-payment?${params.toString()}`
   );
   if (!data?.success || !data?.data) {
-    throw new Error(data?.message || "Unable to verify payment session.");
+    throw new Error(data?.message || "Unable to verify payment status.");
   }
   return data.data;
 }

@@ -229,7 +229,7 @@ class EmailService {
 
   /**
    * Logs pre-booking checkout AND dispatches full formData to the mailbox immediately
-   * when customer clicks Pre-Book via Stripe, so no form details are ever missed.
+   * when customer clicks Pre-Book via Razorpay, so no form details are ever missed.
    */
   async logPreBookingCheckout(formData, activePlan) {
     const base = this.normalizeFormPayload(formData);
@@ -285,14 +285,14 @@ class EmailService {
         payment_amount: payload.payment_amount,
         payment_reference: payload.payment_reference,
         subject: `[PAID ₹${payload.payment_amount || ''}/-] ${
-          payload.subject || payload.service || 'Stripe Pre-Booking Confirmed'
+          payload.subject || payload.service || 'Razorpay Pre-Booking Confirmed'
         }`,
         message:
           payload.message ||
-          `Stripe pre-booking payment of ₹${payload.payment_amount || ''}/- confirmed (Ref: ${
+          `Razorpay pre-booking payment of ₹${payload.payment_amount || ''}/- confirmed (Ref: ${
             payload.payment_reference || 'Confirmed'
           }).`,
-        from_name: 'DevInquire Stripe Checkout',
+        from_name: 'DevInquire Razorpay Checkout',
       });
     }
 

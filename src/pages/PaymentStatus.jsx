@@ -11,18 +11,29 @@ import {
   Send,
 } from "lucide-react";
 import SEO from "../components/SEO";
-import StripeCheckoutModal from "../components/StripeCheckoutModal";
-import { PAYMENT_PLANS, verifyStripeSession } from "../services/paymentService";
-import { submitContactForm, confirmInquiryPayment } from "../services/emailService";
+import RazorpayCheckoutModal from "../components/RazorpayCheckoutModal";
+import {
+  PAYMENT_PLANS,
+  verifyRazorpayStatus,
+} from "../services/paymentService";
+import {
+  submitContactForm,
+  confirmInquiryPayment,
+} from "../services/emailService";
 
 export default function PaymentStatus() {
   const [searchParams] = useSearchParams();
   const status = searchParams.get("status") || "";
-  const sessionId = searchParams.get("session_id") || "";
+  const orderId =
+    searchParams.get("order_id") || searchParams.get("razorpay_order_id") || "";
+  const paymentId =
+    searchParams.get("payment_id") ||
+    searchParams.get("razorpay_payment_id") ||
+    "";
   const planParam = searchParams.get("plan") || "consultation";
 
   const [loading, setLoading] = useState(
-    status === "success" && Boolean(sessionId)
+    status === "success" && Boolean(orderId || paymentId)
   );
   const [receipt, setReceipt] = useState(null);
   const [verifyError, setVerifyError] = useState("");
@@ -65,7 +76,8 @@ export default function PaymentStatus() {
         timeline: savedInquiry.timeline,
         subject: savedInquiry.subject,
         message: savedInquiry.message,
-        form_source: savedInquiry.formSource || savedInquiry.form_source || "Contact Form",
+        form_source:
+          savedInquiry.formSource || savedInquiry.form_source || "Contact Form",
         payment_status: "cancelled",
         payment_plan: planParam,
         payment_amount: fallbackPlan.amountRupees,
@@ -83,9 +95,12 @@ export default function PaymentStatus() {
 
     (async () => {
       let stored = null;
+      let storedReceipt = null;
       try {
         const raw = sessionStorage.getItem("devinquire_pending_inquiry");
         if (raw) stored = JSON.parse(raw);
+        const rawReceipt = sessionStorage.getItem("devinquire_razorpay_receipt");
+        if (rawReceipt) storedReceipt = JSON.parse(rawReceipt);
       } catch {
         // ignore
       }
@@ -93,18 +108,33 @@ export default function PaymentStatus() {
       const inqId = stored?.inquiryId || inq?.inquiryId || null;
 
       try {
-        setLoading(Boolean(sessionId));
-        let verified = null;
-        if (sessionId && sessionId.startsWith("cs_")) {
-          verified = await verifyStripeSession(sessionId, planParam);
+        setLoading(Boolean(orderId || paymentId));
+        let verified = storedReceipt;
+        if (
+          (orderId || paymentId) &&
+          (!verified ||
+            (paymentId && verified.paymentId !== paymentId && verified.transactionId !== paymentId))
+        ) {
+          verified = await verifyRazorpayStatus({
+            orderId,
+            paymentId,
+            planType: planParam,
+          });
         }
 
-        const resolvedPlanId = verified?.planType || stored?.planType || planParam;
+        const resolvedPlanId =
+          verified?.planType || stored?.planType || planParam;
         const resolvedPlan =
           PAYMENT_PLANS[resolvedPlanId] || PAYMENT_PLANS.consultation;
         const resolvedAmount =
-          verified?.amountRupees || stored?.planAmount || resolvedPlan.amountRupees;
-        const resolvedRef = verified?.transactionId || sessionId || `stripe-${Date.now()}`;
+          verified?.amountRupees ||
+          stored?.planAmount ||
+          resolvedPlan.amountRupees;
+        const resolvedRef =
+          verified?.transactionId ||
+          paymentId ||
+          orderId ||
+          `razorpay-${Date.now()}`;
 
         await confirmInquiryPayment({
           inquiry_id: verified?.inquiryId || inqId || undefined,
@@ -114,9 +144,12 @@ export default function PaymentStatus() {
           company: verified?.company || inq?.company || "",
           service: verified?.serviceName || inq?.service || resolvedPlan.label,
           timeline: verified?.timeline || inq?.timeline || "",
-          subject: inq?.subject || `${resolvedPlan.label} (${resolvedPlan.displayPrice})`,
+          subject:
+            inq?.subject ||
+            `${resolvedPlan.label} (${resolvedPlan.displayPrice})`,
           message: inq?.message || "",
-          form_source: inq?.formSource || inq?.form_source || "Stripe Pre-Booking",
+          form_source:
+            inq?.formSource || inq?.form_source || "Razorpay Pre-Booking",
           payment_status: "paid",
           payment_plan: resolvedPlan.id,
           payment_amount: resolvedAmount,
@@ -128,7 +161,8 @@ export default function PaymentStatus() {
         if (active) {
           setReceipt(
             verified || {
-              sessionId: resolvedRef,
+              orderId,
+              paymentId,
               paymentStatus: "paid",
               isPaid: true,
               planType: resolvedPlan.id,
@@ -149,6 +183,7 @@ export default function PaymentStatus() {
           setVerifyError("");
           try {
             sessionStorage.removeItem("devinquire_pending_inquiry");
+            sessionStorage.removeItem("devinquire_razorpay_receipt");
           } catch {
             // ignore
           }
@@ -165,19 +200,20 @@ export default function PaymentStatus() {
             timeline: inq.timeline || "",
             subject: inq.subject || fallbackPlan.label,
             message: inq.message || "",
-            form_source: inq.formSource || inq.form_source || "Stripe Pre-Booking",
+            form_source:
+              inq.formSource || inq.form_source || "Razorpay Pre-Booking",
             payment_status: "paid",
             payment_plan: fallbackPlan.id,
             payment_amount: fallbackPlan.amountRupees,
             payment_currency: "INR",
-            payment_reference: sessionId || `stripe-${Date.now()}`,
+            payment_reference: paymentId || orderId || `razorpay-${Date.now()}`,
             paid_at: new Date().toISOString(),
           }).catch(() => {});
         }
         if (active) {
           setVerifyError(
             err.message ||
-              "Your payment is being confirmed by Stripe. Keep your session reference handy."
+              "Your payment is being confirmed by Razorpay. Keep your payment reference handy."
           );
         }
       } finally {
@@ -188,7 +224,7 @@ export default function PaymentStatus() {
     return () => {
       active = false;
     };
-  }, [status, sessionId, planParam, fallbackPlan]);
+  }, [status, orderId, paymentId, planParam, fallbackPlan]);
 
   const handleCancelledOptOutSubmit = async () => {
     if (!pendingInquiry) return;
@@ -198,7 +234,10 @@ export default function PaymentStatus() {
         ...pendingInquiry,
         inquiry_id: pendingInquiry.inquiryId || undefined,
         payment_status: "opt_out",
-        form_source: pendingInquiry.formSource || pendingInquiry.form_source || "Contact Form",
+        form_source:
+          pendingInquiry.formSource ||
+          pendingInquiry.form_source ||
+          "Contact Form",
         subject:
           pendingInquiry.subject ||
           (pendingInquiry.service
@@ -228,7 +267,7 @@ export default function PaymentStatus() {
             Verifying Your Payment…
           </h1>
           <p className="text-[13.5px] text-[var(--apple-text-secondary)]">
-            Confirming your transaction directly with Stripe.
+            Confirming your transaction directly with Razorpay.
           </p>
         </div>
       </div>
@@ -326,7 +365,7 @@ export default function PaymentStatus() {
         </div>
 
         {pendingInquiry && (
-          <StripeCheckoutModal
+          <RazorpayCheckoutModal
             isOpen={retryModalOpen}
             onClose={() => setRetryModalOpen(false)}
             initialPlan={fallbackPlan.id}
@@ -348,7 +387,7 @@ export default function PaymentStatus() {
     <>
       <SEO
         title="Pre-Booking Confirmed | DevInquire"
-        description="Your priority pre-booking with DevInquire has been confirmed via Stripe."
+        description="Your priority pre-booking with DevInquire has been confirmed via Razorpay."
       />
       <div className="min-h-[80vh] pt-28 pb-20 px-4">
         <div className="max-w-xl mx-auto">
@@ -359,7 +398,7 @@ export default function PaymentStatus() {
               </div>
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#28CD41]/12 text-[#248A3D] dark:text-[#30D158] text-[11px] font-semibold uppercase tracking-wider mb-3">
                 <ShieldCheck className="w-3.5 h-3.5" />
-                Stripe Pre-Booking Confirmed
+                Razorpay Pre-Booking Confirmed
               </span>
               <h1 className="text-2xl sm:text-3xl font-bold text-[var(--apple-text-primary)]">
                 Thank You! Pre-Booking Confirmed
@@ -436,11 +475,11 @@ export default function PaymentStatus() {
                 </div>
               )}
 
-              {(receipt?.transactionId || sessionId) && (
+              {(receipt?.transactionId || paymentId || orderId) && (
                 <div className="flex justify-between gap-4 pt-2 border-t border-[var(--apple-border)]">
                   <span className="text-[var(--apple-text-secondary)]">Reference ID</span>
                   <span className="font-mono text-[12px] text-[var(--apple-text-tertiary)] text-right break-all">
-                    {receipt?.transactionId || sessionId}
+                    {receipt?.transactionId || paymentId || orderId}
                   </span>
                 </div>
               )}
